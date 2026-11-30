@@ -4,6 +4,14 @@ import hashlib
 import pandas as pd
 import streamlit as st
 from model_utils import classify_dataframe, predict_one, safe_csv_bytes
+from bart_api import predict_bart
+
+def hf_token_from_secrets():
+    try:
+        return st.secrets.get("HF_TOKEN", "")
+    except FileNotFoundError:
+        return ""
+
 
 st.set_page_config(page_title="Transaction Categorizer | IT 371", page_icon="💳", layout="wide")
 
@@ -12,13 +20,17 @@ st.caption("Bank transaction categorization • TF-IDF and supervised classifica
 
 with st.sidebar:
     st.header("Model settings")
-    selected_model = st.selectbox("Classification model", ["Linear SVM", "Naive Bayes"], index=0)
+    selected_model = st.selectbox("Classification model", ["Linear SVM", "Naive Bayes", "BART (zero-shot)"], index=0)
     if selected_model == "Linear SVM":
         st.metric("Synthetic test accuracy", "99.72%")
         st.caption("Best performer in the four-model comparison; selected by cross-validation.")
-    else:
+    elif selected_model == "Naive Bayes":
         st.metric("Synthetic test accuracy", "97.11%")
         st.caption("Original Phase 2 baseline classifier.")
+    else:
+        st.caption("BART zero-shot • facebook/bart-large-mnli")
+        st.caption("Not fine-tuned on our banking dataset. Accuracy has not been verified here.")
+        st.info("Hosted by Hugging Face. Requires an HF_TOKEN in Streamlit secrets. API usage may incur charges.")
     st.divider()
     st.write("**17 categories**")
     st.caption("Predictions use the full transaction text, including debit/credit tags when provided.")
@@ -48,14 +60,21 @@ with single_tab:
         submitted = st.form_submit_button("Predict category", type="primary", use_container_width=True)
     if submitted:
         try:
-            result = predict_one(description, tx_type, selected_model)
+            if selected_model == "BART (zero-shot)":
+                with st.spinner("BART is comparing the 17 transaction categories..."):
+                    result = predict_bart(description, tx_type, hf_token_from_secrets())
+            else:
+                result = predict_one(description, tx_type, selected_model)
             st.success(f"Predicted category: **{result['predicted_category']}**")
+            if selected_model == "BART (zero-shot)":
+                st.caption("Zero-shot relative label scores, not calibrated confidence probabilities.")
+                st.dataframe(pd.DataFrame(result["top_scores"]), hide_index=True, use_container_width=True)
             with st.expander("View the text provided to the model"):
                 st.code(result["processed_description"], language=None)
-        except ValueError as error:
+        except (ValueError, RuntimeError) as error:
             st.error(str(error))
         except Exception as error:
-            st.error("The model could not make a prediction. Check that the model files are present.")
+            st.error("The model could not make a prediction. Check the app logs.")
             st.caption(f"Technical details: {error}")
 
 with batch_tab:
@@ -68,6 +87,8 @@ with batch_tab:
     )
     csv_file = st.file_uploader("Upload transactions", type=["csv"], max_upload_size=5)
     default_type = st.selectbox("Type for descriptions without a separate transaction type", ["As written", "Debit", "Credit"])
+    if selected_model == "BART (zero-shot)":
+        st.info("BART is available for single transactions only. Choose SVM or Naive Bayes for CSV uploads.")
     if csv_file is not None:
         try:
             data = pd.read_csv(io.BytesIO(csv_file.getvalue()), dtype=str, keep_default_na=False)
@@ -77,7 +98,7 @@ with batch_tab:
                 st.caption(f"Loaded {len(data):,} rows")
                 st.dataframe(data.head(8), use_container_width=True, hide_index=True)
                 # Cache the result in the session so download clicks do not lose it.
-                if st.button("Categorize uploaded transactions", type="primary"):
+                if st.button("Categorize uploaded transactions", type="primary", disabled=(selected_model == "BART (zero-shot)")):
                     try:
                         st.session_state["bulk_results"] = classify_dataframe(data, default_type, selected_model)
                         st.session_state["bulk_signature"] = (hashlib.sha256(csv_file.getvalue()).hexdigest(), selected_model, default_type)
@@ -116,5 +137,12 @@ with info_tab:
     **Limits:** Synthetic performance does not establish accuracy on real-world financial transactions.
     No transaction amount, timestamp, merchant code, or banking account information is required.
     The SVM does not provide calibrated probability/confidence scores.
+
+    **BART zero-shot:** Uses facebook/bart-large-mnli through Hugging Face Inference Providers.
+    It compares each description against the same 17 category names, without training on
+    our transaction dataset. Its displayed label scores are not calibrated confidence
+    probabilities, and BART has not been evaluated here against our test dataset.
+    The BART API may be slow or require inference credits. Batch CSV mode remains limited
+    to the local TF-IDF models to avoid unexpected API costs.
     """)
     st.caption("Source: DoDataThings/us-bank-transaction-categories-v2 on Hugging Face • This is an educational prototype, not a banking service.")
